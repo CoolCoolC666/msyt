@@ -77,26 +77,57 @@ class ListCollector:
     # ------------------------------------------------------------------
     def collect(self, source: Source, max_pages: Optional[int] = None,
                 resume: bool = True, stop_after: int = 0, should_stop=None,
-                rescan_head: int = 2) -> Dict:
+                rescan_head: int = 2, revisit_head: int = 2) -> Dict:
         """采集一个源。返回统计字典。
 
         `should_stop`：可选回调，返回 True 则**在下一页之前**停下（Web 前端的"停止"）。
         默认 None = 原有行为不变。停下来的水位线记为 paused，可续。
 
         `rescan_head`：采完后**回扫前几页**补漏（默认 2 页）。见 _rescan_head 的说明。
+
+        `revisit_head`：**已收尾**的源（status=done，或 last_page 已顶到分页上限）
+        每次仍回看前几页（默认 2 页）；0 = 完全不看（旧行为）。见下方根因说明。
         """
         cap = min(max_pages or self.cfg.list_max_pages, self.cfg.list_page_cap)
         wm = self.db.get_watermark(source.key)
-        if wm and wm.get("status") == "done" and resume:
-            self.client.log(f"[list] {source.key} 已完成（{wm['rows_total']} 行），跳过")
-            return {"source": source.key, "skipped": True, "rows": wm["rows_total"]}
+
+        # ---- 已收尾的源：不再往后翻，但**必须回看头部** ----
+        # ★ 2026-12-04 定位的「增量采集失效」根因（_报告 第十七节）：
+        #   这里原本在 status='done' 与 last_page>=cap 两个分支**直接 return**，
+        #   一次 HTTP 都不发。而新帖永远落在 page 1，水位线只会往后翻
+        #   → 这类源从此再也发现不了新帖。
+        #   实测：111 个源全部落在此列（done 84 / 顶到 500 页 27 个），
+        #   12-04 08:20 的增量任务 0.1 秒跑完、`新入队 0 条`，
+        #   而同一时刻 global 第 1 页有 87 条比库里新、dept:516 有 9 条。
+        #   所以收尾源的正确做法是「只补头部」：既不再往后翻（省请求、也没得翻），
+        #   又不会把新帖挡在门外。
+        finished = ""
+        if wm and resume:
+            if wm.get("status") == "done":
+                finished = f"已完成（{wm.get('rows_total')} 行）"
+            elif wm.get("last_page") and int(wm["last_page"]) >= cap:
+                finished = f"已到第 {wm['last_page']} 页（上限 {cap}）"
+        if finished:
+            rows_prev = int(wm.get("rows_total") or 0)
+            if not revisit_head:
+                self.client.log(f"[list] {source.key} {finished}，跳过")
+                return {"source": source.key, "skipped": True, "rows": rows_prev,
+                        "head_new": 0}
+            head_new = self._rescan_head(source, revisit_head, rows_prev,
+                                         stop_when_idle=True)
+            if head_new:
+                self.db.save_watermark(
+                    source.key, rows_total=rows_prev + head_new,
+                    rescan_rows=int(wm.get("rescan_rows") or 0) + head_new,
+                    updated_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+            self.client.log(f"[list] {source.key} {finished} → 只回看头部 "
+                            f"{revisit_head} 页，新入库 {head_new} 条")
+            return {"source": source.key, "skipped": True, "head_only": True,
+                    "rows": rows_prev + head_new, "head_new": head_new}
 
         start = 1
         if resume and wm and wm.get("last_page"):
             start = int(wm["last_page"]) + 1
-            if start > cap:
-                self.client.log(f"[list] {source.key} 已到第 {wm['last_page']} 页（上限 {cap}）")
-                return {"source": source.key, "done": True, "rows": wm.get("rows_total", 0)}
 
         self.db.save_watermark(
             source.key, dim=source.dim, code=source.code, name=source.name,
@@ -229,11 +260,17 @@ class ListCollector:
                 "drift_hits": drift_hits, "rescan_new": rescan_new,
                 "oldest_ts": oldest, "newest_ts": newest}
 
-    def _rescan_head(self, source: Source, head_pages: int, total_rows: int) -> int:
+    def _rescan_head(self, source: Source, head_pages: int, total_rows: int,
+                     stop_when_idle: bool = False) -> int:
         """回扫源的前几页，把期间新增/新被回复的帖捞回来。返回**新进库**的条数。
 
         为什么有效：漂移只把内容往**后面**推，所以新出现在前面的帖一定落在前几页里。
         按 tid 幂等入库 → 重复的帖不会产生脏数据，只是白查一次。
+
+        `stop_when_idle`：某一页**既没有新帖、也没有任何变化**就停。
+        列表按时间倒序 → 后面只会更旧，再翻也不会有新东西。
+        ★ 收尾源的「头部巡检」用它（2026-12-04）：不用固定翻几页，
+          断更多久就自己往前探多久，闲时只花 1 次请求。
         """
         before = self.db.conn.execute("SELECT COUNT(*) FROM threads").fetchone()[0]
         found = 0
@@ -247,11 +284,13 @@ class ListCollector:
             if not rows:
                 break
             found += len(rows)
-            self._upsert_with_growth(rows, source)
+            info = self._upsert_with_growth(rows, source)
             for row in rows:
                 self.db.add_source(row.tid, source.key)
                 self.db.set_tags(row.tid, self._tags_of(row, source))
             self.db.add_list_forms(rows, source.key)
+            if stop_when_idle and not info.get("changed"):
+                break
         after = self.db.conn.execute("SELECT COUNT(*) FROM threads").fetchone()[0]
         new = max(0, after - before)
         if new:
@@ -306,7 +345,9 @@ class ListCollector:
             self.db.log("list", source.key, f"changed_{kind}", True,
                         f"{len(items)} 帖{label}：{detail}")
         if not growth:
-            return
+            return {"changed": bool(any(changes.get(k) for k in
+                                        ("new", "state", "replies", "title"))),
+                    "changes": changes, "growth": []}
         g_tids = [g["tid"] for g in growth]
         by_kind: Dict[str, List[Dict[str, Any]]] = {}
         for g in growth:
@@ -329,6 +370,7 @@ class ListCollector:
             self.client.log(f"[list] {source.key} ↻ {len(gs)} 帖"
                             f"{'受理状态变了' if kind == 'state' else '站方有新回复'}"
                             f"（{detail}）→ 已标记待重采")
+        return {"changed": True, "changes": changes, "growth": growth}
 
     # ------------------------------------------------------------------
     @staticmethod

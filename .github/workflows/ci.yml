@@ -41,7 +41,8 @@ jobs:
             test_export_columns.py \
             test_keywords.py \
             test_thread_tags.py \
-            test_evidence.py
+            test_evidence.py \
+            test_head_sweep.py
           do
             echo "===== $t ====="
             python "_tools/$t"

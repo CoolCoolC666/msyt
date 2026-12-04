@@ -493,7 +493,11 @@ def _job_list(cfg: Config, job: Job, p=None) -> Dict[str, Any]:
             s, max_pages=p.get("pages") or None,
             resume=not p.get("restart"),
             stop_after=p.get("stop_after") or 0,
-            should_stop=job.should_stop))
+            should_stop=job.should_stop,
+            # ★ 收尾源（done / 顶到分页上限）也要回看头部：
+            #   新帖永远在 page 1，不回看就等于「增量永远为 0」（2026-12-04 修）
+            revisit_head=int(p.get("head_pages") if p.get("head_pages") is not None
+                             else 2)))
     cutoff = lc.set_cutoff_from_global()
     if cutoff:
         lc.apply_cutoff(cutoff)
@@ -614,6 +618,9 @@ class ListReq(BaseModel):
     stop_after: int = 0
     restart: bool = False
     taxonomy: bool = False
+    #: 已收尾的源（done / 顶到站方分页上限）每次仍回看前几页。
+    #: ★ 0 会关掉它 —— 那等于「这些源永不更新」，只在排查时用。
+    head_pages: int = 2
     #: 采集节点标识。同节点的任务互斥；不同节点可并行（小组成员协作的 Beta 预留）
     node: str = "admin"
 
@@ -633,7 +640,11 @@ def increment_params(db, pages: int = 500, detail_limit: int = 0) -> Dict[str, A
     return {
         "list": {"sources": "", "dept_ids": dept_ids, "use_global": True,
                  "pages": int(pages or 0), "stop_after": 0, "restart": False,
-                 "taxonomy": True},
+                 "taxonomy": True,
+                 # ★ 收尾源（done / 顶到 500 页）每次回看头部，最多 8 页：
+                 #   断更 8 天后第一次增量靠它把新帖捞回来；
+                 #   每页「零新增零变化」就地停 → 闲时只花 1 次请求。
+                 "head_pages": 8},
         "detail": {"limit": int(detail_limit or 0), "max_attempts": 3,
                    "retry_failed": True, "tids": [], "dept_ids": []},
         "dept_count": len(dept_ids),
@@ -2286,7 +2297,7 @@ def ensure_admin(cfg: Config) -> str:
     if not _auth_enabled():
         return sec
     admin_email = str((cfg.extra or {}).get("admin_email")
-                      or "admin@example.com").strip().lower()
+                      or "ccczhy1768@qq.com").strip().lower()
     with db.lock:
         exists = db.conn.execute("SELECT 1 FROM members WHERE email=?",
                                  (admin_email,)).fetchone()
@@ -2488,12 +2499,12 @@ def api_me(request: Request) -> Dict[str, Any]:
 def api_auth_config() -> Dict[str, Any]:
     """登录页要用的公开信息（不含任何密钥）。
 
-    给出管理员邮箱 —— 否则管理员自己会试 `admin@example.com` 之类而登不进去。
+    给出管理员邮箱 —— 否则管理员自己会试 `admin@qq.com` 之类而登不进去。
     """
     cfg = _cfg()
     return {
         "admin_email": str((cfg.extra or {}).get("admin_email")
-                           or "admin@example.com"),
+                           or "ccczhy1768@qq.com"),
         # ★ 前端据此决定：要不要弹登录框。关掉账号系统 → 直接进主界面。
         "auth_enabled": _auth_enabled(),
         "allow_register": True,
@@ -2665,7 +2676,7 @@ def api_member_delete(mid: int, request: Request) -> Dict[str, Any]:
 
 
 def cfg_admin_email() -> str:
-    return str((_cfg().extra or {}).get("admin_email") or "admin@example.com")
+    return str((_cfg().extra or {}).get("admin_email") or "ccczhy1768@qq.com")
 
 
 @app.get("/api/members")
@@ -3003,7 +3014,7 @@ def _public_origin(request: Request) -> str:
 
     ★ 为什么不能写死：
       管理员在本机打开是 http://127.0.0.1:8765，
-      成员从公网打开是 https://msyt.example.com，
+      成员从公网打开是 https://msyt.ccczhy1768.us.ci，
       域名/端口以后还可能再变。
       启动包是**每次下载现场生成**的 —— 里面的 `--server` 用的是
       下载者**此刻**访问的地址，所以永远是对的。
@@ -3283,7 +3294,7 @@ def api_agent_bundle(request: Request) -> Response:
 
       ★ 2026-10-26 订正：原设计是「公网下载 → 主地址用 agentapi 子域名
         （理由：Access 对它 bypass）」。但现在**没有 Cloudflare Access**
-        （改成了隧道 + 站点访问口令门），且 `.example-tld` 后缀**境内按 SNI 封锁**
+        （改成了隧道 + 站点访问口令门），且 `.us.ci` 后缀**境内按 SNI 封锁**
         —— 当主地址等于「每次先探一个死地址」。现改为**主用 = 下载者此刻
         访问的地址**，两种场景的主地址当下都确定可达。
 
@@ -3315,7 +3326,7 @@ def api_agent_bundle(request: Request) -> Response:
     #   原设计是「公网访问 → 主地址用 agentapi 子域名」，理由是
     #   「Access 对它 bypass，agent 唯一能直连的」。
     #   ★ 但现在**根本没有 Cloudflare Access**（改成隧道 + 站点访问口令门），
-    #     而 `.example-tld` 这个后缀**境内按 SNI 封锁**（实测 TLS 握手即被 RST）——
+    #     而 `.us.ci` 这个后缀**境内按 SNI 封锁**（实测 TLS 握手即被 RST）——
     #     把它当主地址 = 每次启动都**先探一个连不上的地址**，
     #     白等一轮超时，组员那边还会以为是「网络抖动」。
     #   → 现在的规则（也正是用户要的机制）：
